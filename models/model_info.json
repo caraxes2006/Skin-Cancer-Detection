@@ -1,0 +1,28 @@
+{
+  "training_date": "2025-12-18 01:36:19",
+  "dataset": "HAM10000 (hmnist_28_28)",
+  "total_samples": 10015,
+  "train_samples": 2000,
+  "test_samples": 500,
+  "input_shape": "28x28x3 (784 features)",
+  "class_distribution": {
+    "benign": 2055,
+    "malignant": 7960
+  },
+  "model_performance": {
+    "knn": {
+      "accuracy": 0.816,
+      "training_time": 0.00708460807800293
+    },
+    "svm": {
+      "accuracy": 0.818,
+      "training_time": 5.431024789810181
+    },
+    "rf": {
+      "accuracy": 0.84,
+      "training_time": 0.572847843170166
+    }
+  },
+  "best_model": "rf",
+  "best_accuracy": 0.84
+}
