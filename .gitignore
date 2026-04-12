@@ -1,1 +1,7 @@
 /data
+/models
+/notebooks
+src/__pycache__
+/Papers
+/Sample Tests
+ham10000-skin-lesion.zip
