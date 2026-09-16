@@ -1,8 +1,7 @@
-# app.py - SKIN CANCER DETECTION WITH REAL ML MODEL INFERENCE
+# app.py - SKIN CANCER DETECTION WITH CNN INFERENCE (MobileNetV2, EfficientNetB3, ResNet50)
 import streamlit as st
 import pandas as pd
 import numpy as np
-import joblib
 import os
 import sys
 import io
@@ -11,9 +10,8 @@ import cv2
 import matplotlib.pyplot as plt
 from datetime import datetime
 
-# Add src to path for image_processor import
+# Add src to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
-from image_processor import SkinLesionProcessor
 
 # ── Page Setup ───────────────────────────────────────────────────
 st.set_page_config(
@@ -55,10 +53,24 @@ st.markdown("""
     .model-card.high-risk  { border-left-color: #FF4444 !important; }
     .model-card.borderline { border-left-color: #FFA500 !important; }
     .model-card.low-risk   { border-left-color: #00C851 !important; }
+    .model-card.cnn-card   { border-left-color: #7C3AED !important; }
 
     .model-detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-top: 15px; }
     .model-detail-label { color: #AAAAAA; }
     .model-detail-value { color: #FFFFFF; font-weight: 600; text-align: right; }
+
+    .cnn-badge {
+        display: inline-block;
+        background: linear-gradient(90deg, #7C3AED, #4F46E5);
+        color: white;
+        font-size: 0.65rem;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 20px;
+        margin-left: 8px;
+        vertical-align: middle;
+        letter-spacing: 0.05em;
+    }
 
     .stDataFrame { background-color: #1E1E1E !important; border-radius: 8px !important; overflow: hidden !important; }
     .stDataFrame td { color: #FFFFFF !important; padding: 8px !important; }
@@ -88,30 +100,39 @@ st.markdown("""
 
     .model-status-ok  { color: #00C851; font-weight: 600; }
     .model-status-err { color: #FF4444; font-weight: 600; }
+    .model-status-cnn { color: #7C3AED; font-weight: 600; }
 </style>
 """, unsafe_allow_html=True)
 
-# ── Load Models (cached) ─────────────────────────────────────────
+# ── CNN Model Registry ─────────────────────────────────────────────
+# 'preprocess' controls normalization at inference time — MUST match
+# what each model was actually trained with (see _preprocess_for_model).
+CNN_MODEL_FILES = {
+    'CNN (MobileNetV2)':    {'path': 'models/cnn_mobilenet.h5',      'preprocess': 'rescale'},
+    'CNN (EfficientNetB3)': {'path': 'models/cnn_efficientnetb3.h5', 'preprocess': 'efficientnet'},
+    'CNN (ResNet50)':       {'path': 'models/cnn_resnet50.h5',       'preprocess': 'rescale'},
+}
+
+
+# ── Load CNN Models (cached) ──────────────────────────────────────
 @st.cache_resource
-def load_models():
-    model_files = {
-        'K-Nearest Neighbors':    'models/knn_pixel.pkl',
-        'Support Vector Machine': 'models/svm_pixel.pkl',
-        'Random Forest':          'models/rf_pixel.pkl',
-    }
+def load_cnn_models():
+    """Load all available CNN models once at startup."""
+    import tensorflow as tf
     loaded = {}
-    for name, path in model_files.items():
-        if os.path.exists(path):
+    for name, cfg in CNN_MODEL_FILES.items():
+        if os.path.exists(cfg['path']):
             try:
-                loaded[name] = joblib.load(path)
+                loaded[name] = tf.keras.models.load_model(cfg['path'])
             except Exception:
                 loaded[name] = None
         else:
             loaded[name] = None
     return loaded
 
-processor = SkinLesionProcessor(target_size=(28, 28))
-models    = load_models()
+
+# ── Initialize ───────────────────────────────────────────────────
+cnn_models = load_cnn_models()
 
 # ── Title ────────────────────────────────────────────────────────
 st.title("🔬 AI Skin Cancer Detection System")
@@ -159,8 +180,8 @@ def extract_abcd_features(image):
             border = max(0, min(1 - circularity, 0.9))
         else:
             border = 0.2
-        x, y, w, h      = cv2.boundingRect(contour)
-        diameter_pixels  = max(w, h)
+        x, y, w, h     = cv2.boundingRect(contour)
+        diameter_pixels = max(w, h)
         mask = np.zeros_like(gray)
         cv2.drawContours(mask, [contour], -1, 255, thickness=cv2.FILLED)
     else:
@@ -198,22 +219,20 @@ def calculate_abcd_score(abcd_features):
     return min(score, 100)
 
 
-# ── Image Quality Check (Fix 3) ──────────────────────────────────
+# ── Image Quality Check ───────────────────────────────────────────
 def check_image_suitability(image):
     w, h     = image.size
     warnings = []
-
-    aspect = max(w, h) / min(w, h)
+    aspect   = max(w, h) / min(w, h)
     if aspect > 1.8:
         warnings.append("Image is not square — please crop so the lesion fills most of the frame.")
     if w > 1500 and h > 1500:
         warnings.append("Image appears to be a full photo. Zoom in on the single lesion only for accurate results.")
     if w < 50 or h < 50:
         warnings.append("Image resolution is very low. Use a clearer, closer photo.")
-
-    img_array = np.array(image.convert('RGB'))
-    cy, cx    = h // 2, w // 2
-    crop      = img_array[cy//2: cy + cy//2, cx//2: cx + cx//2]
+    img_array   = np.array(image.convert('RGB'))
+    cy, cx      = h // 2, w // 2
+    crop        = img_array[cy//2: cy + cy//2, cx//2: cx + cx//2]
     if crop.size > 0:
         channel_std = np.std(crop.reshape(-1, 3), axis=0).mean()
         if channel_std > 72:
@@ -222,36 +241,56 @@ def check_image_suitability(image):
     return warnings
 
 
-# ── Real Model Inference (Fix 1) ─────────────────────────────────
-def run_model_inference(image, selected_models):
-    img_flat, _ = processor.preprocess_for_prediction(image)
-    img_flat    = img_flat.reshape(1, -1)   # (1, 2352)
+# ── CNN Preprocessing (architecture-specific) ─────────────────────
+def _preprocess_for_model(image, preprocess_type):
+    """Resize + normalize an image to match what each CNN was TRAINED on.
 
+    IMPORTANT: this must mirror each model's training pipeline exactly:
+    - MobileNetV2 and ResNet50 here were both trained with
+      ImageDataGenerator(rescale=1./255) -> plain /255, range [0,1].
+    - EfficientNetB3 was trained with efficientnet.preprocess_input
+      (raw 0-255 in, normalized internally by the model's own layers).
+    If you retrain any of these with different preprocessing, update
+    the corresponding branch below to match — a mismatch here won't
+    error, it will just silently produce wrong probabilities.
+    """
+    img = image.convert('RGB').resize((224, 224))
+    arr = np.array(img).astype('float32')
+
+    if preprocess_type == 'rescale':
+        arr = arr / 255.0
+    elif preprocess_type == 'efficientnet':
+        from tensorflow.keras.applications.efficientnet import preprocess_input
+        arr = preprocess_input(arr)
+    else:
+        raise ValueError(f"Unknown preprocess type: {preprocess_type}")
+
+    return np.expand_dims(arr, axis=0)
+
+
+# ── CNN Inference (multi-model) ────────────────────────────────────
+def run_cnn_inference(image, selected_cnns):
+    """Run inference across all selected CNN models."""
     results = []
-    for display_name, model in models.items():
-        if not selected_models.get(display_name, False):
+    for name, cfg in CNN_MODEL_FILES.items():
+        if not selected_cnns.get(name, False):
             continue
 
+        model = cnn_models.get(name)
         if model is None:
             results.append({
-                'Model': display_name, 'Prediction': 'MODEL NOT LOADED',
-                'Confidence': 'N/A', 'Raw': -1, 'error': True
+                'Model': name,
+                'Prediction': f"MODEL NOT LOADED — place {os.path.basename(cfg['path'])} in models/",
+                'Confidence': 'N/A', 'Raw': -1,
+                'MalignantProb': 50.0, 'error': True, 'is_cnn': True
             })
             continue
 
         try:
-            prob           = model.predict_proba(img_flat)[0]  # [P(benign), P(malignant)]
-            malignant_prob = float(prob[1]) * 100
-            confidence     = float(max(prob)) * 100
+            cnn_input      = _preprocess_for_model(image, cfg['preprocess'])
+            malignant_prob = float(model.predict(cnn_input, verbose=0)[0][0]) * 100
+            confidence     = max(malignant_prob, 100 - malignant_prob)
 
-            # ── Probability-based threshold ───────────────────────
-            # Uses raw malignant probability — NOT the binary pred label.
-            # This avoids both over-flagging (pimples → HIGH RISK)
-            # and under-flagging (real lesions → LOW RISK).
-            #
-            #  ≥ 65%  → HIGH RISK    (model strongly leans malignant)
-            #  40–65% → BORDERLINE   (model is uncertain — could go either way)
-            #  < 40%  → LOW RISK     (model strongly leans benign)
             if malignant_prob >= 65:
                 risk_label = 'HIGH RISK - Malignant'
             elif malignant_prob >= 40:
@@ -260,41 +299,45 @@ def run_model_inference(image, selected_models):
                 risk_label = 'LOW RISK - Benign'
 
             results.append({
-                'Model':         display_name,
+                'Model':         name,
                 'Prediction':    risk_label,
                 'Confidence':    f"{confidence:.1f}%",
                 'MalignantProb': malignant_prob,
-                'Raw':           int(prob[1] >= 0.5),
-                'error':         False
+                'Raw':           int(malignant_prob >= 50),
+                'error':         False,
+                'is_cnn':        True
             })
         except Exception as e:
             results.append({
-                'Model': display_name,
+                'Model': name,
                 'Prediction': f'ERROR: {str(e)[:40]}',
-                'Confidence': 'N/A', 'Raw': -1, 'error': True
+                'Confidence': 'N/A', 'Raw': -1,
+                'MalignantProb': 50.0, 'error': True, 'is_cnn': True
             })
-
     return results
 
 
-def run_full_analysis(image, selected_models):
+# ── Full Analysis ─────────────────────────────────────────────────
+def run_full_analysis(image, selected_cnns):
     abcd_features, edges, mask = extract_abcd_features(image)
-    abcd_score    = calculate_abcd_score(abcd_features)
-    model_results = run_model_inference(image, selected_models)
+    abcd_score = calculate_abcd_score(abcd_features)
 
-    for r in model_results:
+    all_results = run_cnn_inference(image, selected_cnns)
+
+    # Attach ABCD to every result
+    for r in all_results:
         r['ABCD Score'] = f"{abcd_score:.1f}/100"
         r['Asymmetry']  = abcd_features['Asymmetry']
         r['Border']     = abcd_features['Border']
         r['Color']      = abcd_features['Color']
         r['Diameter']   = abcd_features['Diameter']
 
-    valid_results    = [r for r in model_results if not r.get('error')]
+    valid_results    = [r for r in all_results if not r.get('error')]
     high_risk_count  = sum(1 for r in valid_results if 'HIGH RISK'  in r['Prediction'])
     borderline_count = sum(1 for r in valid_results if 'BORDERLINE' in r['Prediction'])
     total_models     = len(valid_results)
 
-    return model_results, high_risk_count, borderline_count, total_models, abcd_features, abcd_score, edges, mask
+    return all_results, high_risk_count, borderline_count, total_models, abcd_features, abcd_score, edges, mask
 
 
 # ── Sidebar ───────────────────────────────────────────────────────
@@ -361,14 +404,23 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("🤖 Model Selection")
-    use_knn = st.checkbox("K-Nearest Neighbors",    True, key="use_knn")
-    use_svm = st.checkbox("Support Vector Machine",  True, key="use_svm")
-    use_rf  = st.checkbox("Random Forest",           True, key="use_rf")
+    use_cnn_mobilenet = st.checkbox(
+        "🧠 MobileNetV2", True, key="use_cnn_mobilenet",
+        help="Lightweight CNN — requires cnn_mobilenet.h5 in models/"
+    )
+    use_cnn_effnet = st.checkbox(
+        "🧠 EfficientNetB3", True, key="use_cnn_effnet",
+        help="Higher-capacity CNN — requires cnn_efficientnetb3.h5 in models/"
+    )
+    use_cnn_resnet = st.checkbox(
+        "🧠 ResNet50", True, key="use_cnn_resnet",
+        help="Classic literature-baseline CNN — requires cnn_resnet50.h5 in models/"
+    )
 
-    selected_models = {
-        'K-Nearest Neighbors':    use_knn,
-        'Support Vector Machine': use_svm,
-        'Random Forest':          use_rf,
+    selected_cnns = {
+        'CNN (MobileNetV2)':    use_cnn_mobilenet,
+        'CNN (EfficientNetB3)': use_cnn_effnet,
+        'CNN (ResNet50)':       use_cnn_resnet,
     }
 
     st.markdown("---")
@@ -378,15 +430,14 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("📦 Model Status")
-    all_ok = True
-    for name, model in models.items():
+    for name, model in cnn_models.items():
         if model is not None:
-            st.markdown(f"<span class='model-status-ok'>✅ {name}</span>", unsafe_allow_html=True)
+            st.markdown(f"<span class='model-status-cnn'>🧠 {name} ✅</span>", unsafe_allow_html=True)
         else:
-            st.markdown(f"<span class='model-status-err'>❌ {name} — not found</span>", unsafe_allow_html=True)
-            all_ok = False
-    if not all_ok:
-        st.warning("Run `python src/train_pixel_models.py` to generate missing models.")
+            st.markdown(f"<span class='model-status-err'>🧠 {name} — not found</span>", unsafe_allow_html=True)
+            path = CNN_MODEL_FILES[name]['path']
+            if selected_cnns.get(name):
+                st.caption(f"Train on Colab → download → place at {path}")
 
     st.markdown("---")
     st.caption("System Status: ✅ Ready")
@@ -405,10 +456,11 @@ elif st.session_state.uploaded_image is not None:
 
 if current_image is not None:
     if st.session_state.analysis_results is None or st.button("🔄 Re-analyze"):
-        with st.spinner("Running ML model inference..."):
+        with st.spinner("Running CNN inference..."):
             (results, high_risk_count, borderline_count, total_models,
-             abcd_features, abcd_score, edges, mask) = run_full_analysis(current_image, selected_models)
-
+             abcd_features, abcd_score, edges, mask) = run_full_analysis(
+                current_image, selected_cnns
+            )
             st.session_state.analysis_results = {
                 'results':          results,
                 'high_risk_count':  high_risk_count,
@@ -432,11 +484,11 @@ if current_image is not None:
 
     col1, col2 = st.columns([1, 1], gap="large")
 
+    # ── Left Column ───────────────────────────────────────────────
     with col1:
         st.subheader("📸 Image Preview")
         st.image(current_image, caption=image_source_name, use_container_width=True)
 
-        # Image quality warnings
         quality_warnings = check_image_suitability(current_image)
         if quality_warnings:
             for w in quality_warnings:
@@ -503,6 +555,7 @@ if current_image is not None:
                 st.pyplot(fig, use_container_width=True)
                 plt.style.use('default')
 
+    # ── Right Column ──────────────────────────────────────────────
     with col2:
         st.subheader("🤖 AI Model Analysis")
 
@@ -514,6 +567,8 @@ if current_image is not None:
                     st.error(f"**{result['Model']}**: {result['Prediction']}")
                     continue
 
+                is_cnn = result.get('is_cnn', False)
+
                 if 'HIGH RISK' in result['Prediction']:
                     card_class = "high-risk"
                     risk_color = "#FF4444"
@@ -524,9 +579,13 @@ if current_image is not None:
                     card_class = "low-risk"
                     risk_color = "#00C851"
 
+                cnn_badge = '<span class="cnn-badge">DEEP LEARNING</span>' if is_cnn else ''
+
                 st.markdown(f"""
-                <div class="model-card {card_class}">
-                    <div style="font-size: 1.2rem; font-weight: 600; color: #FFFFFF; margin-bottom: 10px;">{result['Model']}</div>
+                <div class="model-card {card_class}{'  cnn-card' if is_cnn else ''}">
+                    <div style="font-size: 1.2rem; font-weight: 600; color: #FFFFFF; margin-bottom: 10px;">
+                        {result['Model']}{cnn_badge}
+                    </div>
                     <div style="font-size: 1.1rem; margin: 10px 0; color: {risk_color};">{result['Prediction']}</div>
                     <div class="model-detail-grid">
                         <div class="model-detail-label">Confidence:</div>
@@ -537,6 +596,7 @@ if current_image is not None:
                 </div>
                 """, unsafe_allow_html=True)
 
+            # ── Overall Assessment ────────────────────────────────
             st.subheader("📋 Medical Assessment")
 
             if total_models == 0:
@@ -572,6 +632,7 @@ if current_image is not None:
 4. Watch for any changes
                 """)
 
+            # ── Model Details Table ───────────────────────────────
             if show_details and results:
                 st.subheader("🔍 Model Details")
                 details_data = []
@@ -601,7 +662,7 @@ else:
     st.markdown("""
     <div style='text-align: center; padding: 3rem 1rem;'>
         <h3>🔬 Skin Cancer Detection System</h3>
-        <p>Analyze skin lesions using trained ML models + ABCD analysis</p>
+        <p>Analyze skin lesions using MobileNetV2, EfficientNetB3, and ResNet50 CNNs + ABCD analysis</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -624,7 +685,7 @@ st.markdown("---")
 st.markdown("""
 <div style='text-align: center; color: #666; font-size: 0.9em;'>
     <p>🔬 Skin Cancer AI Project | B.Tech Computer Science</p>
-    <p>ML-based detection: SVM · KNN · Random Forest | ABCD Analysis</p>
+    <p>Deep Learning: MobileNetV2 · EfficientNetB3 · ResNet50 | ABCD Analysis</p>
     <p>Developed By: Ishaan Dadhwal</p>
 </div>
 """, unsafe_allow_html=True)
